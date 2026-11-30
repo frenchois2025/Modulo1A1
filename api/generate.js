@@ -7,6 +7,8 @@ const MAX_PROMPT_LENGTH = 8000;
 const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
 const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite'];
 const GEMINI_RETRY_DELAY_MS = 200;
+const GEMINI_ATTEMPT_TIMEOUT_MS = 12000;
+const GEMINI_TOTAL_BUDGET_MS = 50000;
 const RETRYABLE_GEMINI_STATUSES = new Set([429, 503]);
 const FALLBACK_GEMINI_STATUSES = new Set([404, 429, 503]);
 
@@ -107,63 +109,74 @@ module.exports = async function handler(req, res) {
   // 4) Appel Gemini ; la clé est transmise dans le header et non dans l’URL.
   const primaryModel = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
   const models = [primaryModel, ...GEMINI_FALLBACK_MODELS.filter(model => model !== primaryModel)];
-  const requestBody = JSON.stringify({
-    contents: [{ parts: [{ text: prompt }] }],
-    generationConfig: {
-      temperature: 0.7,
-      maxOutputTokens: 1800,
-      responseMimeType: 'application/json',
-      thinkingConfig: { thinkingBudget: 0 }
-    }
+  const generationConfig = {
+    temperature: 0.7,
+    maxOutputTokens: 1800,
+    responseMimeType: 'application/json'
+  };
+  if (!Object.prototype.hasOwnProperty.call(generationConfig, 'thinkingConfig')) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+  const geminiStartedAt = Date.now();
+  const modelsTried = [];
+  let lastGeminiError = null;
+  const timeoutResponse = () => jsonError(res, 504, 'Délai dépassé lors de l’appel à Gemini.', {
+    cause: 'global_timeout',
+    modelsTried,
+    lastStatus: lastGeminiError ? lastGeminiError.status : null,
+    lastMessage: lastGeminiError ? lastGeminiError.message : null
   });
 
-  let lastGeminiError = null;
-  try {
-    for (const model of models) {
-      let response;
-      let data = {};
+  for (const model of models) {
+    let retry429Used = false;
+    let thinkingRetryUsed = false;
+    let useThinkingConfig = true;
+    let moveToNextModel = false;
 
-      // Une seule tentative supplémentaire après un 429/503 sur ce modèle.
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+    while (!moveToNextModel) {
+      const remainingMs = GEMINI_TOTAL_BUDGET_MS - (Date.now() - geminiStartedAt);
+      if (remainingMs <= 0) return timeoutResponse();
+
+      const timeoutMs = Math.min(GEMINI_ATTEMPT_TIMEOUT_MS, remainingMs);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const attemptStartedAt = Date.now();
+      modelsTried.push(model);
+      let response = null;
+      let data = {};
+      let attemptError = null;
+      const attemptConfig = { ...generationConfig };
+      if (!useThinkingConfig) delete attemptConfig.thinkingConfig;
+      const requestBody = JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: attemptConfig
+      });
+
+      try {
         response = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-            body: requestBody
+            body: requestBody,
+            signal: controller.signal
           }
         );
-
-        let rawBody = '';
-        try { rawBody = await response.text(); } catch (_) { rawBody = ''; }
-        // Ne jamais laisser la clé apparaître dans les journaux ou les détails renvoyés.
-        const safeBody = apiKey ? rawBody.split(apiKey).join('[REDACTED]') : rawBody;
+        const rawBody = await response.text();
         try { data = rawBody ? JSON.parse(rawBody) : {}; }
         catch (_) { data = {}; }
-
-        if (response.ok) break;
-        const geminiMessage = data && data.error && typeof data.error.message === 'string'
-          ? data.error.message
-          : safeBody;
-        const safeMessage = apiKey ? geminiMessage.split(apiKey).join('[REDACTED]') : geminiMessage;
-        console.error('Gemini HTTP error', {
-          status: response.status,
-          model,
-          body: safeBody
-        });
-        lastGeminiError = {
-          status: response.status,
-          message: safeMessage.slice(0, 300),
-          model
-        };
-
-        if (attempt === 0 && RETRYABLE_GEMINI_STATUSES.has(response.status)) {
-          await new Promise(resolve => setTimeout(resolve, GEMINI_RETRY_DELAY_MS));
-          continue;
-        }
-        break;
+      } catch (err) {
+        attemptError = controller.signal.aborted || (err && err.name === 'AbortError')
+          ? 'Gemini timeout par tentative (abort).'
+          : (err && typeof err.message === 'string' ? err.message : 'Échec de la requête Gemini.');
+        if (apiKey) attemptError = attemptError.split(apiKey).join('[REDACTED]');
+      } finally {
+        clearTimeout(timer);
       }
 
+      const durationMs = Date.now() - attemptStartedAt;
+      const status = response ? response.status : (attemptError && attemptError.includes('timeout') ? 'ABORTED' : 'NETWORK_ERROR');
+      console.log('Gemini attempt', { model, status, durationMs });
       if (response && response.ok) {
         const aiText = data && data.candidates && data.candidates[0] && data.candidates[0].content &&
           data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
@@ -174,18 +187,49 @@ module.exports = async function handler(req, res) {
         return res.status(200).json({ content: [{ type: 'text', text: aiText }] });
       }
 
-      if (!response || !FALLBACK_GEMINI_STATUSES.has(response.status)) break;
-    }
+      if (attemptError) {
+        lastGeminiError = {
+          status: status === 'ABORTED' ? 'ABORTED' : null,
+          message: attemptError.slice(0, 300),
+          model
+        };
+        // Un abort ou une erreur réseau entraîne le passage au modèle suivant.
+        moveToNextModel = true;
+        continue;
+      }
 
-    const message = lastGeminiError
-      ? `Gemini a renvoyé HTTP ${lastGeminiError.status} avec le modèle ${lastGeminiError.model}.`
-      : 'Gemini n’a pas pu traiter la requête.';
-    return jsonError(res, 502, 'Erreur renvoyée par Gemini.', {
-      cause: lastGeminiError || { status: null, message, model: primaryModel }
-    });
-  } catch (_) {
-    return jsonError(res, 502, 'Échec de l’appel à Gemini.', {
-      cause: { status: null, message: 'Échec de la requête Gemini.', model: primaryModel }
-    });
+      let geminiMessage = data && data.error && typeof data.error.message === 'string'
+        ? data.error.message
+        : `Gemini HTTP ${response.status}`;
+      if (apiKey) geminiMessage = geminiMessage.split(apiKey).join('[REDACTED]');
+      lastGeminiError = { status: response.status, message: geminiMessage.slice(0, 300), model };
+
+      if (response.status === 400 && useThinkingConfig && !thinkingRetryUsed && /thinking/i.test(geminiMessage)) {
+        thinkingRetryUsed = true;
+        useThinkingConfig = false;
+        continue;
+      }
+      if (RETRYABLE_GEMINI_STATUSES.has(response.status) && !retry429Used) {
+        retry429Used = true;
+        const retryWait = Math.min(GEMINI_RETRY_DELAY_MS, Math.max(0, GEMINI_TOTAL_BUDGET_MS - (Date.now() - geminiStartedAt)));
+        if (retryWait > 0) await new Promise(resolve => setTimeout(resolve, retryWait));
+        continue;
+      }
+      if (FALLBACK_GEMINI_STATUSES.has(response.status)) {
+        moveToNextModel = true;
+        continue;
+      }
+      // Les autres réponses HTTP ne sont pas considérées comme réessayables.
+      const elapsedMs = Date.now() - geminiStartedAt;
+      if (elapsedMs >= GEMINI_TOTAL_BUDGET_MS) return timeoutResponse();
+      return jsonError(res, 502, 'Erreur renvoyée par Gemini.', { cause: lastGeminiError });
+    }
   }
+
+  if (Date.now() - geminiStartedAt >= GEMINI_TOTAL_BUDGET_MS || (lastGeminiError && lastGeminiError.status === 'ABORTED')) return timeoutResponse();
+  return jsonError(res, 502, 'Erreur renvoyée par Gemini.', {
+    cause: lastGeminiError || { status: null, message: 'Gemini n’a pas pu traiter la requête.', model: primaryModel }
+  });
 };
+
+module.exports.config = { maxDuration: 60 };
