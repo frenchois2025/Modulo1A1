@@ -1,9 +1,14 @@
-// Endpoint Vercel : /api/generate
+// Source du endpoint Vercel : à déployer sous /api/generate.js (dossier api à la racine du projet).
+// Endpoint public : /api/generate
 // Variables d'environnement requises : GEMINI_API_KEY, SUPABASE_URL, SUPABASE_ANON_KEY.
 // ALLOWED_ORIGIN n'est pas requis : les requêtes navigateur sont limitées à la même origine.
 
 const MAX_PROMPT_LENGTH = 8000;
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
+const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-flash-latest', 'gemini-2.5-flash-lite'];
+const GEMINI_RETRY_DELAY_MS = 200;
+const RETRYABLE_GEMINI_STATUSES = new Set([429, 503]);
+const FALLBACK_GEMINI_STATUSES = new Set([404, 429, 503]);
 
 function jsonError(res, status, error, details) {
   const payload = { error };
@@ -100,41 +105,87 @@ module.exports = async function handler(req, res) {
   if (!apiKey) return jsonError(res, 500, 'Configuration Gemini manquante côté serveur (GEMINI_API_KEY).');
 
   // 4) Appel Gemini ; la clé est transmise dans le header et non dans l’URL.
+  const primaryModel = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const models = [primaryModel, ...GEMINI_FALLBACK_MODELS.filter(model => model !== primaryModel)];
+  const requestBody = JSON.stringify({
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      temperature: 0.7,
+      maxOutputTokens: 1800,
+      responseMimeType: 'application/json',
+      thinkingConfig: { thinkingBudget: 0 }
+    }
+  });
+
+  let lastGeminiError = null;
   try {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 1800,
-            responseMimeType: 'application/json',
-            thinkingConfig: { thinkingBudget: 0 }
+    for (const model of models) {
+      let response;
+      let data = {};
+
+      // Une seule tentative supplémentaire après un 429/503 sur ce modèle.
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        response = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+            body: requestBody
           }
-        })
+        );
+
+        let rawBody = '';
+        try { rawBody = await response.text(); } catch (_) { rawBody = ''; }
+        // Ne jamais laisser la clé apparaître dans les journaux ou les détails renvoyés.
+        const safeBody = apiKey ? rawBody.split(apiKey).join('[REDACTED]') : rawBody;
+        try { data = rawBody ? JSON.parse(rawBody) : {}; }
+        catch (_) { data = {}; }
+
+        if (response.ok) break;
+        const geminiMessage = data && data.error && typeof data.error.message === 'string'
+          ? data.error.message
+          : safeBody;
+        const safeMessage = apiKey ? geminiMessage.split(apiKey).join('[REDACTED]') : geminiMessage;
+        console.error('Gemini HTTP error', {
+          status: response.status,
+          model,
+          body: safeBody
+        });
+        lastGeminiError = {
+          status: response.status,
+          message: safeMessage.slice(0, 300),
+          model
+        };
+
+        if (attempt === 0 && RETRYABLE_GEMINI_STATUSES.has(response.status)) {
+          await new Promise(resolve => setTimeout(resolve, GEMINI_RETRY_DELAY_MS));
+          continue;
+        }
+        break;
       }
-    );
 
-    let data;
-    try { data = await response.json(); }
-    catch (_) { data = {}; }
-    if (!response.ok) {
-      return jsonError(res, 502, 'Erreur renvoyée par Gemini.', {
-        cause: `gemini_http_${response.status}`
-      });
+      if (response && response.ok) {
+        const aiText = data && data.candidates && data.candidates[0] && data.candidates[0].content &&
+          data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
+          data.candidates[0].content.parts[0].text;
+        if (typeof aiText !== 'string') {
+          return jsonError(res, 502, 'Gemini n’a renvoyé aucun texte généré.', { cause: 'empty_gemini_response' });
+        }
+        return res.status(200).json({ content: [{ type: 'text', text: aiText }] });
+      }
+
+      if (!response || !FALLBACK_GEMINI_STATUSES.has(response.status)) break;
     }
 
-    const aiText = data.candidates && data.candidates[0] && data.candidates[0].content &&
-      data.candidates[0].content.parts && data.candidates[0].content.parts[0] &&
-      data.candidates[0].content.parts[0].text;
-    if (typeof aiText !== 'string') {
-      return jsonError(res, 502, 'Gemini n’a renvoyé aucun texte généré.', { cause: 'empty_gemini_response' });
-    }
-    return res.status(200).json({ content: [{ type: 'text', text: aiText }] });
-  } catch (err) {
-    return jsonError(res, 502, 'Échec de l’appel à Gemini.', { cause: 'gemini_request_failed' });
+    const message = lastGeminiError
+      ? `Gemini a renvoyé HTTP ${lastGeminiError.status} avec le modèle ${lastGeminiError.model}.`
+      : 'Gemini n’a pas pu traiter la requête.';
+    return jsonError(res, 502, 'Erreur renvoyée par Gemini.', {
+      cause: lastGeminiError || { status: null, message, model: primaryModel }
+    });
+  } catch (_) {
+    return jsonError(res, 502, 'Échec de l’appel à Gemini.', {
+      cause: { status: null, message: 'Échec de la requête Gemini.', model: primaryModel }
+    });
   }
 };
